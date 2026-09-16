@@ -1,0 +1,17 @@
+[package]
+name = "mini-hypr-protocol"
+description = "Frozen v1 wire types for Mini Hyprland Agent Realms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
