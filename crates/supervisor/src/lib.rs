@@ -1,12 +1,19 @@
 //! Trusted supervisor for Mini Hyprland Agent Realms.
 //!
-//! This milestone only contains the pieces needed by the boundary probe:
-//! the Bubblewrap wrapper that is the only way to start nested Hyprland,
-//! strict read-only Hyprland IPC, the `wp_security_context_v1` broker and the
-//! private runtime path budget.
+//! The boundary probe pieces (the Bubblewrap wrapper that is the only way to
+//! start nested Hyprland, strict read-only Hyprland IPC, the
+//! `wp_security_context_v1` broker and the private runtime path budget) plus
+//! the pure core runtime: agent sandbox plan, resource scope plan, realm
+//! registry and control-socket framing.
 
+pub use mini_hypr_protocol as protocol;
+
+pub mod agent_sandbox;
 pub mod compositor_sandbox;
+pub mod framing;
 pub mod hypr_ipc;
+pub mod realm_registry;
+pub mod resource_scope;
 pub mod security_context;
 
 use std::path::Path;
