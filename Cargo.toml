@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol"]
+members = ["crates/protocol", "crates/supervisor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,10 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 serde_json = "1"
+rustix = { version = "1.1", default-features = false, features = ["std", "pipe", "process"] }
+signal-hook = { version = "0.4", default-features = false }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
