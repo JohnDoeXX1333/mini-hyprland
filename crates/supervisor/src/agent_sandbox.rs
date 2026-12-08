@@ -246,6 +246,34 @@ impl AgentSandboxPlan {
         argv.extend(self.bwrap_argv());
         argv
     }
+
+    /// Like [`Self::argv`], but adds `--dns-forward <dns_ip>` to `pasta` and
+    /// mounts a private `resolv_conf` at `/etc/resolv.conf` inside `bwrap` so
+    /// hosts using systemd-resolved's `127.0.0.53` stub still resolve DNS
+    /// inside the isolated network namespace while keeping host loopback
+    /// blocked.
+    pub fn argv_with_dns(&self, dns_ip: &str, resolv_conf: &Path) -> Vec<OsString> {
+        let mut pasta = self.pasta_argv();
+        if let Some(sep) = pasta.iter().rposition(|a| a == "--") {
+            pasta.splice(
+                sep..sep,
+                [OsString::from("--dns-forward"), OsString::from(dns_ip)],
+            );
+        }
+        let mut bwrap = self.bwrap_argv();
+        if let Some(chdir) = bwrap.iter().position(|a| a == "--chdir") {
+            bwrap.splice(
+                chdir..chdir,
+                [
+                    OsString::from("--ro-bind"),
+                    resolv_conf.as_os_str().to_owned(),
+                    OsString::from("/etc/resolv.conf"),
+                ],
+            );
+        }
+        pasta.extend(bwrap);
+        pasta
+    }
 }
 
 fn push(argv: &mut Vec<OsString>, items: &[&str]) {

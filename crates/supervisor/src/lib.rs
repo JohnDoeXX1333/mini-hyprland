@@ -2,18 +2,32 @@
 //!
 //! The boundary probe pieces (the Bubblewrap wrapper that is the only way to
 //! start nested Hyprland, strict read-only Hyprland IPC, the
-//! `wp_security_context_v1` broker and the private runtime path budget) plus
-//! the pure core runtime: agent sandbox plan, resource scope plan, realm
-//! registry and control-socket framing.
+//! `wp_security_context_v1` broker and the private runtime path budget), the
+//! pure core runtime (agent sandbox plan, resource scope plan, realm registry
+//! and control-socket framing) and their composition: the per-realm systemd
+//! scope, the nested compositor lifecycle, the realm-init control client, one
+//! realm's runtime and the manager that drives every realm.
 
 pub use mini_hypr_protocol as protocol;
 
 pub mod agent_sandbox;
+pub mod capture;
+pub mod cli;
+pub mod client;
 pub mod compositor_sandbox;
+pub mod control_client;
+pub mod daemon;
 pub mod framing;
 pub mod hypr_ipc;
+pub mod input;
+pub mod nested_compositor;
+pub mod parent_sink;
+pub mod peek_viewer;
+pub mod realm_manager;
 pub mod realm_registry;
+pub mod realm_runtime;
 pub mod resource_scope;
+pub mod scope_process;
 pub mod security_context;
 
 use std::path::Path;
@@ -117,6 +131,10 @@ mod tests {
     fn only_reviewed_commands_are_spawned() {
         let sources = [
             ("lib.rs", include_str!("lib.rs")),
+            ("capture.rs", include_str!("capture.rs")),
+            ("input.rs", include_str!("input.rs")),
+            ("parent_sink.rs", include_str!("parent_sink.rs")),
+            ("peek_viewer.rs", include_str!("peek_viewer.rs")),
             ("hypr_ipc.rs", include_str!("hypr_ipc.rs")),
             ("security_context.rs", include_str!("security_context.rs")),
             (
@@ -127,6 +145,16 @@ mod tests {
                 "bin/boundary_probe.rs",
                 include_str!("bin/boundary_probe.rs"),
             ),
+            ("bin/core_probe.rs", include_str!("bin/core_probe.rs")),
+            ("control_client.rs", include_str!("control_client.rs")),
+            ("nested_compositor.rs", include_str!("nested_compositor.rs")),
+            ("realm_manager.rs", include_str!("realm_manager.rs")),
+            ("realm_runtime.rs", include_str!("realm_runtime.rs")),
+            ("scope_process.rs", include_str!("scope_process.rs")),
+            ("cli.rs", include_str!("cli.rs")),
+            ("client.rs", include_str!("client.rs")),
+            ("daemon.rs", include_str!("daemon.rs")),
+            ("bin/mini-hypr.rs", include_str!("bin/mini-hypr.rs")),
         ];
         let spawn = concat!("Command", "::new(");
         let allowed = [
@@ -134,6 +162,13 @@ mod tests {
             (
                 "compositor_sandbox.rs",
                 concat!("Command", "::new(&self.bwrap)"),
+            ),
+            ("scope_process.rs", concat!("Command", "::new(SYSTEMD_RUN)")),
+            ("scope_process.rs", concat!("Command", "::new(SYSTEMCTL)")),
+            // Test-only fake for systemd-run; spawns fixed /usr/bin fixtures.
+            (
+                "scope_process.rs",
+                concat!("Command", "::new(self.fixture[0])"),
             ),
         ];
         let forbidden = [

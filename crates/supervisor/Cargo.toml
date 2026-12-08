@@ -9,12 +9,17 @@ publish.workspace = true
 
 [dependencies]
 mini-hypr-protocol.workspace = true
+nix.workspace = true
+png.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
+wayland-backend.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
+xkeysym.workspace = true
 
 [lints]
 workspace = true

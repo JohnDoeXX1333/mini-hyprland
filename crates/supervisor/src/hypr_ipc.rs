@@ -1,11 +1,13 @@
-//! Strict, read-only client for the Hyprland 0.55.2 command socket.
+//! Strict client for the Hyprland 0.57.2 command socket.
 //!
-//! Framing (from Hyprland's `hyprCtlFDTick`): the client writes one request
-//! string and the server reads it in 1023-byte chunks, stopping at a short
-//! read. The server writes the reply and closes the connection. Requests here
-//! are always shorter than one chunk and the write half is shut down so the
-//! server can never block waiting for more bytes. Only fixed read-only
-//! queries exist; there is no way to send a dispatcher or keyword.
+//! Framing (from Hyprland 0.57.2 `src/ipc/s1/Unix.cpp`): the client writes one
+//! request string and shuts down its write half; the server reads in 4096-byte
+//! chunks up to 1 MiB (dropping idle peers after 5 s), writes the reply, and
+//! closes the connection.
+//!
+//! Host queries only ever use the read-only [`Query`] enum. Mutating
+//! [`NestedCommand`]s are a closed, validated allowlist used strictly against a
+//! realm's nested compositor socket (never the host).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -74,6 +76,7 @@ impl From<io::Error> for IpcError {
 pub enum OptionName {
     XwaylandEnabled,
     EnforcePermissions,
+    AnimationsEnabled,
 }
 
 impl OptionName {
@@ -81,17 +84,21 @@ impl OptionName {
         match self {
             Self::XwaylandEnabled => "xwayland:enabled",
             Self::EnforcePermissions => "ecosystem:enforce_permissions",
+            Self::AnimationsEnabled => "animations:enabled",
         }
     }
 }
 
-/// The complete set of requests this client can send. All are read-only.
+/// The complete set of read-only requests this client can send (safe on host or nested).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Query {
     Version,
     Clients,
     Workspaces,
     Monitors,
+    MonitorsAll,
+    ActiveWindow,
+    ConfigErrors,
     GetOption(OptionName),
 }
 
@@ -102,9 +109,224 @@ impl Query {
             Self::Clients => "j/clients".into(),
             Self::Workspaces => "j/workspaces".into(),
             Self::Monitors => "j/monitors".into(),
+            Self::MonitorsAll => "j/monitors all".into(),
+            Self::ActiveWindow => "j/activewindow".into(),
+            Self::ConfigErrors => "j/configerrors".into(),
             Self::GetOption(name) => format!("j/getoption {}", name.as_str()),
         }
     }
+}
+
+/// Extracts any non-empty config error lines from a `j/configerrors` reply.
+/// Hyprland 0.57.2 returns `[""]` when the Lua config loaded cleanly.
+pub fn parse_config_errors(reply: &Value) -> Result<Vec<String>, IpcError> {
+    let items = reply
+        .as_array()
+        .ok_or(IpcError::Shape("configerrors is not an array"))?;
+    let mut errors = Vec::new();
+    for item in items {
+        let line = item
+            .as_str()
+            .ok_or(IpcError::Shape("configerrors entry is not a string"))?
+            .trim();
+        if !line.is_empty() {
+            errors.push(line.to_owned());
+        }
+    }
+    Ok(errors)
+}
+
+/// Fullscreen action for [`NestedCommand::Fullscreen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenAction {
+    Toggle,
+    Set,
+    Unset,
+}
+
+impl FullscreenAction {
+    fn as_lua(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::Set => "set",
+            Self::Unset => "unset",
+        }
+    }
+}
+
+/// Closed, validated allowlist of mutating commands allowed ONLY on a realm's
+/// nested Hyprland socket. Raw `eval` / `exec_cmd` passthrough is never exposed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NestedCommand {
+    OutputCreateHeadless {
+        name: String,
+    },
+    MonitorDisable {
+        output: String,
+    },
+    MonitorEnable {
+        output: String,
+        width: u32,
+        height: u32,
+        refresh: u32,
+    },
+    MonitorMirror {
+        output: String,
+        source: String,
+        width: u32,
+        height: u32,
+        refresh: u32,
+    },
+    FocusWindow {
+        address: String,
+    },
+    CloseWindow {
+        address: String,
+    },
+    MoveWindowToWorkspace {
+        address: String,
+        workspace: u32,
+    },
+    Workspace {
+        workspace: u32,
+    },
+    Fullscreen {
+        action: FullscreenAction,
+    },
+}
+
+pub fn validate_output_name(name: &str) -> Result<(), IpcError> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(IpcError::InvalidRequest("invalid output name"))
+    }
+}
+
+pub fn validate_window_address(address: &str) -> Result<(), IpcError> {
+    let hex = address.strip_prefix("0x").ok_or(IpcError::InvalidRequest(
+        "window address must start with 0x",
+    ))?;
+    if !hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(IpcError::InvalidRequest("invalid window address"))
+    }
+}
+
+fn validate_mode(width: u32, height: u32, refresh: u32) -> Result<(), IpcError> {
+    if (320..=7680).contains(&width)
+        && (240..=4320).contains(&height)
+        && (15..=240).contains(&refresh)
+    {
+        Ok(())
+    } else {
+        Err(IpcError::InvalidRequest("monitor mode out of range"))
+    }
+}
+
+fn validate_workspace(ws: u32) -> Result<(), IpcError> {
+    if (1..=100).contains(&ws) {
+        Ok(())
+    } else {
+        Err(IpcError::InvalidRequest("workspace must be in 1..=100"))
+    }
+}
+
+impl NestedCommand {
+    pub fn render(&self) -> Result<String, IpcError> {
+        let cmd = match self {
+            Self::OutputCreateHeadless { name } => {
+                validate_output_name(name)?;
+                format!("output create headless {name}")
+            }
+            Self::MonitorDisable { output } => {
+                validate_output_name(output)?;
+                format!("eval hl.monitor({{output=\"{output}\", disabled=true}})")
+            }
+            Self::MonitorEnable {
+                output,
+                width,
+                height,
+                refresh,
+            } => {
+                validate_output_name(output)?;
+                validate_mode(*width, *height, *refresh)?;
+                format!(
+                    "eval hl.monitor({{output=\"{output}\", mode=\"{width}x{height}@{refresh}\", position=\"0x0\", scale=\"1\"}})"
+                )
+            }
+            Self::MonitorMirror {
+                output,
+                source,
+                width,
+                height,
+                refresh,
+            } => {
+                validate_output_name(output)?;
+                validate_output_name(source)?;
+                validate_mode(*width, *height, *refresh)?;
+                format!(
+                    "eval hl.monitor({{output=\"{output}\", disabled=false, mode=\"{width}x{height}@{refresh}\", position=\"auto\", scale=\"1\", mirror=\"{source}\"}})"
+                )
+            }
+            Self::FocusWindow { address } => {
+                validate_window_address(address)?;
+                format!("dispatch hl.dsp.focus({{ window = \"address:{address}\" }})")
+            }
+            Self::CloseWindow { address } => {
+                validate_window_address(address)?;
+                format!("dispatch hl.dsp.window.close({{ window = \"address:{address}\" }})")
+            }
+            Self::MoveWindowToWorkspace { address, workspace } => {
+                validate_window_address(address)?;
+                validate_workspace(*workspace)?;
+                format!(
+                    "dispatch hl.dsp.window.move({{ workspace = {workspace}, window = \"address:{address}\", follow = false }})"
+                )
+            }
+            Self::Workspace { workspace } => {
+                validate_workspace(*workspace)?;
+                format!("dispatch hl.dsp.focus({{ workspace = {workspace} }})")
+            }
+            Self::Fullscreen { action } => {
+                format!(
+                    "dispatch hl.dsp.window.fullscreen({{ mode = \"fullscreen\", action = \"{}\" }})",
+                    action.as_lua()
+                )
+            }
+        };
+        let _ = frame_request(&cmd)?;
+        Ok(cmd)
+    }
+}
+
+/// Sends one validated mutating command to a nested compositor socket and
+/// returns its trimmed plain-text reply.
+pub fn send_nested_command(socket: &Path, command: &NestedCommand) -> Result<String, IpcError> {
+    let rendered = command.render()?;
+    let frame = frame_request(&rendered)?;
+    check_socket_path(socket).map_err(IpcError::SocketPath)?;
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(IPC_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_TIMEOUT))?;
+    stream.write_all(&frame)?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    stream
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut reply)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(IpcError::ReplyTooLarge);
+    }
+    Ok(String::from_utf8_lossy(&reply).trim().to_owned())
 }
 
 /// Validates and frames one request. Rejects anything that is not a single
@@ -280,6 +502,100 @@ pub fn parse_clients(reply: &Value) -> Result<BTreeSet<ClientKey>, IpcError> {
                 address: field_str(c, "address", "client.address")?.to_owned(),
                 pid: field_i64(c, "pid", "client.pid")?,
                 class: field_str(c, "class", "client.class")?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Parses `j/clients` into protocol [`crate::protocol::WindowInfo`] entries.
+pub fn parse_window_infos(reply: &Value) -> Result<Vec<crate::protocol::WindowInfo>, IpcError> {
+    let items = reply
+        .as_array()
+        .ok_or(IpcError::Shape("clients is not an array"))?;
+    items
+        .iter()
+        .map(|c| {
+            let at = c
+                .get("at")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() >= 2)
+                .ok_or(IpcError::Shape("client.at"))?;
+            let size = c
+                .get("size")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() >= 2)
+                .ok_or(IpcError::Shape("client.size"))?;
+            let x = at[0]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or(IpcError::Shape("client.at[0]"))?;
+            let y = at[1]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or(IpcError::Shape("client.at[1]"))?;
+            let width = size[0]
+                .as_i64()
+                .and_then(|v| u32::try_from(v.max(0)).ok())
+                .ok_or(IpcError::Shape("client.size[0]"))?;
+            let height = size[1]
+                .as_i64()
+                .and_then(|v| u32::try_from(v.max(0)).ok())
+                .ok_or(IpcError::Shape("client.size[1]"))?;
+            Ok(crate::protocol::WindowInfo {
+                address: field_str(c, "address", "client.address")?.to_owned(),
+                class: field_str(c, "class", "client.class")?.to_owned(),
+                title: field_str(c, "title", "client.title")?.to_owned(),
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect()
+}
+
+/// One monitor from `j/monitors`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MonitorInfo {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub disabled: bool,
+    pub focused: bool,
+}
+
+pub fn parse_monitors(reply: &Value) -> Result<Vec<MonitorInfo>, IpcError> {
+    let items = reply
+        .as_array()
+        .ok_or(IpcError::Shape("monitors is not an array"))?;
+    items
+        .iter()
+        .map(|m| {
+            let x = field_i64(m, "x", "monitor.x")
+                .and_then(|v| i32::try_from(v).map_err(|_| IpcError::Shape("monitor.x")))?;
+            let y = field_i64(m, "y", "monitor.y")
+                .and_then(|v| i32::try_from(v).map_err(|_| IpcError::Shape("monitor.y")))?;
+            let width = field_i64(m, "width", "monitor.width").and_then(|v| {
+                u32::try_from(v.max(0)).map_err(|_| IpcError::Shape("monitor.width"))
+            })?;
+            let height = field_i64(m, "height", "monitor.height").and_then(|v| {
+                u32::try_from(v.max(0)).map_err(|_| IpcError::Shape("monitor.height"))
+            })?;
+            let scale = m.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+            let disabled = m.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            let focused = m.get("focused").and_then(Value::as_bool).unwrap_or(false);
+            Ok(MonitorInfo {
+                name: field_str(m, "name", "monitor.name")?.to_owned(),
+                x,
+                y,
+                width,
+                height,
+                scale,
+                disabled,
+                focused,
             })
         })
         .collect()
@@ -648,5 +964,122 @@ mod tests {
         let diff = compare(&before, &after);
         assert_eq!(diff.instances_added, vec!["other:10".to_string()]);
         assert_eq!(diff.instances_removed, vec!["host:10".to_string()]);
+    }
+
+    #[test]
+    fn nested_commands_render_valid_057_syntax_and_reject_injection() {
+        assert_eq!(Query::ActiveWindow.command(), "j/activewindow");
+        assert_eq!(Query::ConfigErrors.command(), "j/configerrors");
+        assert_eq!(
+            Query::GetOption(OptionName::AnimationsEnabled).command(),
+            "j/getoption animations:enabled"
+        );
+        assert_eq!(
+            parse_config_errors(&json!([""])).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_config_errors(&json!(["bad key foo"])).unwrap(),
+            vec!["bad key foo".to_owned()]
+        );
+        assert_eq!(
+            NestedCommand::OutputCreateHeadless {
+                name: "MINI-1".into()
+            }
+            .render()
+            .unwrap(),
+            "output create headless MINI-1"
+        );
+        assert_eq!(
+            NestedCommand::MonitorDisable {
+                output: "WAYLAND-1".into()
+            }
+            .render()
+            .unwrap(),
+            "eval hl.monitor({output=\"WAYLAND-1\", disabled=true})"
+        );
+        assert_eq!(
+            NestedCommand::MonitorMirror {
+                output: "WAYLAND-1".into(),
+                source: "MINI-1".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60,
+            }
+            .render()
+            .unwrap(),
+            "eval hl.monitor({output=\"WAYLAND-1\", disabled=false, mode=\"1920x1080@60\", position=\"auto\", scale=\"1\", mirror=\"MINI-1\"})"
+        );
+        assert_eq!(
+            NestedCommand::FocusWindow {
+                address: "0x55d0c0ffee00".into()
+            }
+            .render()
+            .unwrap(),
+            "dispatch hl.dsp.focus({ window = \"address:0x55d0c0ffee00\" })"
+        );
+        assert_eq!(
+            NestedCommand::MoveWindowToWorkspace {
+                address: "0x1a".into(),
+                workspace: 2,
+            }
+            .render()
+            .unwrap(),
+            "dispatch hl.dsp.window.move({ workspace = 2, window = \"address:0x1a\", follow = false })"
+        );
+        // Reject injection / bad inputs
+        assert!(
+            NestedCommand::OutputCreateHeadless {
+                name: "MINI-1;os.execute".into()
+            }
+            .render()
+            .is_err()
+        );
+        assert!(
+            NestedCommand::FocusWindow {
+                address: "0x1\"}) os.execute(\"id\")".into()
+            }
+            .render()
+            .is_err()
+        );
+        assert!(NestedCommand::Workspace { workspace: 0 }.render().is_err());
+        assert!(
+            NestedCommand::Workspace { workspace: 101 }
+                .render()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_window_infos_and_monitors() {
+        let wins = parse_window_infos(&json!([{
+            "address": "0xdeadbeef",
+            "class": "kitty",
+            "title": "shell",
+            "at": [10, 20],
+            "size": [800, 600]
+        }]))
+        .unwrap();
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].address, "0xdeadbeef");
+        assert_eq!(
+            (wins[0].x, wins[0].y, wins[0].width, wins[0].height),
+            (10, 20, 800, 600)
+        );
+
+        let mons = parse_monitors(&json!([{
+            "name": "MINI-1",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "scale": 1.0,
+            "disabled": false,
+            "focused": true
+        }]))
+        .unwrap();
+        assert_eq!(mons.len(), 1);
+        assert_eq!(mons[0].name, "MINI-1");
+        assert_eq!((mons[0].width, mons[0].height), (1920, 1080));
     }
 }

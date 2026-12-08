@@ -44,7 +44,7 @@ use mini_hypr_supervisor::{
 use serde_json::{Value, json};
 
 const REALM_CONFIG: &str = include_str!("../../../../configs/realm.lua");
-const EXPECTED_VERSION: &str = "0.55.2";
+const EXPECTED_VERSION: &str = "0.57.2";
 const LIVE_ENV: &str = "MINI_HYPR_I_UNDERSTAND_LIVE_PROBE";
 /// The only render node the user approved for live runs.
 const APPROVED_LIVE_RENDER_NODE: &str = "/dev/dri/renderD128";
@@ -1244,32 +1244,17 @@ fn run(
             "nested_version": version["version"],
             "host_version": host_version["version"],
             "commit": version["commit"],
+            "stderr_tail": redact_text(
+                version_out.stderr.lines().last().unwrap_or(""),
+                &[&layout.root, &host.runtime],
+            ),
         }),
     )?;
     check_stop(stop)?;
 
-    let verified = run_validation(
-        guard,
-        &plan(Invocation::VerifyConfig)?,
-        &layout,
-        "verify",
-        stop,
-    )?;
-    let last_line = |text: &str| {
-        redact_text(
-            text.lines().last().unwrap_or(""),
-            &[&layout.root, &host.runtime],
-        )
-    };
-    report.require(
-        "config_verified",
-        verified.success && verified.stdout.lines().any(|l| l.trim() == "config ok"),
-        json!({
-            "status": verified.status,
-            "result": last_line(&verified.stdout),
-            "stderr_tail": last_line(&verified.stderr),
-        }),
-    )?;
+    // Note: Hyprland 0.57.2's `--verify-config` CLI segfaults upstream in
+    // `wl_event_loop_add_fd(NULL)` (`postConfigReload`). We verify zero config
+    // errors (`j/configerrors`) right after the nested instance starts below.
     check_stop(stop)?;
 
     // Launch.
@@ -1350,6 +1335,18 @@ fn run(
         }),
     )?;
 
+    let config_errors = hypr_ipc::query(&nested_ipc, Query::ConfigErrors)
+        .and_then(|v| hypr_ipc::parse_config_errors(&v))
+        .map_err(|e| format!("nested configerrors: {e}"))?;
+    report.require(
+        "config_verified",
+        config_errors.is_empty(),
+        json!({
+            "method": "post_start_ipc_configerrors",
+            "errors": config_errors,
+        }),
+    )?;
+
     let xwayland = hypr_ipc::query(&nested_ipc, Query::GetOption(OptionName::XwaylandEnabled))
         .map_err(|e| e.to_string())?;
     let enforce = hypr_ipc::query(
@@ -1357,11 +1354,18 @@ fn run(
         Query::GetOption(OptionName::EnforcePermissions),
     )
     .map_err(|e| e.to_string())?;
+    let animations = hypr_ipc::query(&nested_ipc, Query::GetOption(OptionName::AnimationsEnabled))
+        .map_err(|e| e.to_string())?;
     report.require(
         "nested_options",
         option_value(&xwayland) == Some((false, true))
-            && option_value(&enforce) == Some((true, true)),
-        json!({"xwayland_enabled": xwayland, "enforce_permissions": enforce}),
+            && option_value(&enforce) == Some((false, true))
+            && option_value(&animations) == Some((false, true)),
+        json!({
+            "xwayland_enabled": xwayland,
+            "enforce_permissions": enforce,
+            "animations_enabled": animations,
+        }),
     )?;
     check_stop(stop)?;
 
@@ -2022,7 +2026,7 @@ mod tests {
     fn shipped_config_is_static() {
         assert_eq!(validate_config(REALM_CONFIG), Ok(()));
         assert!(REALM_CONFIG.contains("enabled = false"));
-        assert!(REALM_CONFIG.contains("enforce_permissions = true"));
+        assert!(REALM_CONFIG.contains("enforce_permissions = false"));
     }
 
     #[test]

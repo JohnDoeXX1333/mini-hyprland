@@ -41,7 +41,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -748,13 +748,43 @@ impl SandboxPlan {
     /// Starts the wrapper with output going to the given files. This is the
     /// only way to run a plan, for short validation runs and for the
     /// long-running compositor alike.
+    ///
+    /// Spawning runs on a persistent process-lifetime thread so that
+    /// `bwrap --die-with-parent` (`PR_SET_PDEATHSIG`, which Linux binds to the
+    /// spawning thread, not the process) does not SIGKILL the compositor when
+    /// a short-lived client-connection thread exits.
     pub fn spawn(&self, stdout: File, stderr: File) -> io::Result<SandboxedCompositor> {
-        let child = self.command().stdout(stdout).stderr(stderr).spawn()?;
+        let mut cmd = self.command();
+        cmd.stdout(stdout).stderr(stderr);
+        let child = spawn_on_persistent_thread(cmd)?;
         Ok(SandboxedCompositor {
             child,
             bwrap: self.bwrap.clone(),
         })
     }
+}
+
+type SpawnJob = (Command, mpsc::Sender<io::Result<Child>>);
+
+fn spawn_on_persistent_thread(cmd: Command) -> io::Result<Child> {
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnJob>> = OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnJob>();
+        let _ = thread::Builder::new()
+            .name("bwrap-spawner".into())
+            .spawn(move || {
+                while let Ok((mut cmd, reply)) = rx.recv() {
+                    let _ = reply.send(cmd.spawn());
+                }
+            });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send((cmd, reply_tx))
+        .map_err(|_| io::Error::other("bwrap spawner thread stopped"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| io::Error::other("bwrap spawner dropped reply"))?
 }
 
 /// `/proc/<pid>/stat` fields after the command name: state, ppid, pgrp.

@@ -25,7 +25,7 @@ use wayland_protocols::wp::security_context::v1::client::wp_security_context_v1:
 
 use crate::check_socket_path;
 
-/// Globals Hyprland 0.55.2 exposes to sandboxed clients (its
+/// Globals Hyprland 0.57.2 exposes to sandboxed clients (its
 /// `ALLOWED_WHITELIST` plus the per-monitor `wl_output` globals). Everything
 /// else is privileged.
 pub const SANDBOX_ALLOWED_GLOBALS: &[&str] = &[
@@ -50,6 +50,7 @@ pub const SANDBOX_ALLOWED_GLOBALS: &[&str] = &[
     "zwp_pointer_constraints_v1",
     "xdg_activation_v1",
     "ext_idle_notifier_v1",
+    "ext_background_effect_manager_v1",
     "org_kde_kwin_server_decoration_manager",
     "zwp_tablet_manager_v2",
     "wp_presentation",
@@ -320,7 +321,7 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), SANDBOX_ALLOWED_GLOBALS.len());
-        assert_eq!(SANDBOX_ALLOWED_GLOBALS.len(), 39);
+        assert_eq!(SANDBOX_ALLOWED_GLOBALS.len(), 40);
     }
 
     #[test]
